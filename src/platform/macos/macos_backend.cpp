@@ -498,6 +498,13 @@ namespace lvh::detail {
           scroll_lines_per_detent_value {read_scroll_lines_per_detent(scrollwheel_scaling)},
           last_screen_locked {screen_locked()} {
         configure_source();
+        // The lock screen picks its keyboard layout from the event's keyboard type, so match the physical keyboard.
+        // shortcut: experimental, read once at startup; refresh it on lock changes if the lock screen still disagrees.
+        if (const auto keyboard_type = source ? CGEventSourceGetKeyboardType(source) : 0; keyboard_source && keyboard_type != 0) {
+          CGEventSourceSetKeyboardType(keyboard_source, keyboard_type);
+        } else if (keyboard_source && LMGetKbdType() != 0) {
+          CGEventSourceSetKeyboardType(keyboard_source, LMGetKbdType());
+        }
       }
 
       MacosInputState(const MacosInputState &) = delete;
