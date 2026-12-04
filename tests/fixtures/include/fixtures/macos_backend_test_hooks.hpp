@@ -153,6 +153,15 @@ namespace lvh::detail::test {
   bool macos_backend_is_modifier_key(KeyboardKeyCode key_code);
 
   /**
+   * @brief Read the character a Windows virtual key types on the US English layout.
+   *
+   * @param key_code Windows virtual key code.
+   * @param shifted Whether Shift is held.
+   * @return UTF-16 character, or no value for keys that do not type a printable character.
+   */
+  std::optional<std::uint16_t> macos_backend_us_english_character(KeyboardKeyCode key_code, bool shifted);
+
+  /**
    * @brief Resolve the flags the macOS backend adds to a key event for the key itself.
    *
    * @param key_code Portable key code.

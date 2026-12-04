@@ -249,6 +249,10 @@ namespace lvh::detail::test {
     return static_cast<std::uint16_t>(*mapped);
   }
 
+  std::optional<std::uint16_t> macos_backend_us_english_character(KeyboardKeyCode key_code, bool shifted) {
+    return macos::us_english_character(key_code, shifted);
+  }
+
   bool macos_backend_is_modifier_key(KeyboardKeyCode key_code) {
     const auto mapped = macos::macos_key_code(key_code);
     if (!mapped) {

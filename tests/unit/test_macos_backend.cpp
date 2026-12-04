@@ -57,6 +57,18 @@ TEST_F(MacosBackendTest, TranslatesKeyboardKeys) {
   EXPECT_FALSE(lvh::detail::test::macos_backend_key_code(0xFFFF).has_value());
 }
 
+TEST_F(MacosBackendTest, MapsVirtualKeysToUsEnglishCharacters) {
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0x41, false), u'a');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0x41, true), u'A');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0x4D, false), u'm');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0x31, false), u'1');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0x31, true), u'!');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0xBA, false), u';');
+  EXPECT_EQ(lvh::detail::test::macos_backend_us_english_character(0xDE, true), u'"');
+  EXPECT_FALSE(lvh::detail::test::macos_backend_us_english_character(0x20, false).has_value());
+  EXPECT_FALSE(lvh::detail::test::macos_backend_us_english_character(0x70, false).has_value());
+}
+
 TEST_F(MacosBackendTest, IdentifiesModifierKeys) {
   EXPECT_TRUE(lvh::detail::test::macos_backend_is_modifier_key(0x10));
   EXPECT_TRUE(lvh::detail::test::macos_backend_is_modifier_key(0x11));

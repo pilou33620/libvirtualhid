@@ -498,13 +498,6 @@ namespace lvh::detail {
           scroll_lines_per_detent_value {read_scroll_lines_per_detent(scrollwheel_scaling)},
           last_screen_locked {screen_locked()} {
         configure_source();
-        // The lock screen picks its keyboard layout from the event's keyboard type, so match the physical keyboard.
-        // shortcut: experimental, read once at startup; refresh it on lock changes if the lock screen still disagrees.
-        if (const auto keyboard_type = source ? CGEventSourceGetKeyboardType(source) : 0; keyboard_source && keyboard_type != 0) {
-          CGEventSourceSetKeyboardType(keyboard_source, keyboard_type);
-        } else if (keyboard_source && LMGetKbdType() != 0) {
-          CGEventSourceSetKeyboardType(keyboard_source, LMGetKbdType());
-        }
       }
 
       MacosInputState(const MacosInputState &) = delete;
@@ -628,6 +621,49 @@ namespace lvh::detail {
     }
 
     /**
+     * @brief Character a Windows virtual key types on the US English layout.
+     *
+     * @param key_code Windows virtual key code.
+     * @param shifted Whether Shift is held.
+     * @return UTF-16 character, or no value for keys that do not type a printable character.
+     */
+    inline std::optional<UniChar> us_english_character(KeyboardKeyCode key_code, bool shifted) {
+      if (key_code >= 0x41 && key_code <= 0x5A) {
+        return static_cast<UniChar>(shifted ? key_code : key_code + 0x20);
+      }
+      if (key_code >= 0x30 && key_code <= 0x39) {
+        constexpr std::array<UniChar, 10> shifted_digits {u')', u'!', u'@', u'#', u'$', u'%', u'^', u'&', u'*', u'('};
+        return shifted ? shifted_digits[key_code - 0x30] : static_cast<UniChar>(key_code);
+      }
+
+      struct OemCharacters {
+        KeyboardKeyCode key_code;  ///< Windows OEM virtual key code.
+        UniChar plain;  ///< Character typed without Shift.
+        UniChar shifted;  ///< Character typed with Shift.
+      };
+
+      constexpr std::array<OemCharacters, 11> oem_characters {{
+        {0xBA, u';', u':'},
+        {0xBB, u'=', u'+'},
+        {0xBC, u',', u'<'},
+        {0xBD, u'-', u'_'},
+        {0xBE, u'.', u'>'},
+        {0xBF, u'/', u'?'},
+        {0xC0, u'`', u'~'},
+        {0xDB, u'[', u'{'},
+        {0xDC, u'\\', u'|'},
+        {0xDD, u']', u'}'},
+        {0xDE, u'\'', u'"'},
+      }};
+      for (const auto &entry : oem_characters) {
+        if (entry.key_code == key_code) {
+          return shifted ? entry.shifted : entry.plain;
+        }
+      }
+      return std::nullopt;
+    }
+
+    /**
      * @brief Backend keyboard backed by CoreGraphics keyboard events.
      */
     class MacosKeyboard final: public BackendKeyboard {
@@ -659,6 +695,14 @@ namespace lvh::detail {
         const auto keyboard_event = create_keyboard_event(*state_, *key, event.pressed);
         if (!keyboard_event) {
           return OperationStatus::failure(backend_failure, "create macOS keyboard event");
+        }
+
+        // A non-normalized key names the character to type, not a US key position: on a non-US layout
+        // such as AZERTY the position would type another character, so attach the intended character.
+        if (!event.uses_normalized_key_code) {
+          if (const auto character = us_english_character(event.key_code, (state_->keyboard_flags & kCGEventFlagMaskShift) != 0)) {
+            CGEventKeyboardSetUnicodeString(keyboard_event, 1, &*character);
+          }
         }
 
         CGEventPost(kCGSessionEventTap, keyboard_event);
