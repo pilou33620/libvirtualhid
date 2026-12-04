@@ -69,6 +69,16 @@ TEST_F(MacosBackendTest, MapsVirtualKeysToUsEnglishCharacters) {
   EXPECT_FALSE(lvh::detail::test::macos_backend_us_english_character(0x70, false).has_value());
 }
 
+TEST_F(MacosBackendTest, ReusesPostedPointerLocationOnlyWhileFreshAndOnScreen) {
+  using lvh::detail::test::macos_backend_uses_cached_pointer_location;
+  EXPECT_TRUE(macos_backend_uses_cached_pointer_location(true, 100, 100, 1920, 1080, 0));
+  EXPECT_TRUE(macos_backend_uses_cached_pointer_location(true, 100, 100, 1920, 1080, 49));
+  EXPECT_FALSE(macos_backend_uses_cached_pointer_location(true, 100, 100, 1920, 1080, 50));
+  EXPECT_FALSE(macos_backend_uses_cached_pointer_location(false, 100, 100, 1920, 1080, 0));
+  EXPECT_FALSE(macos_backend_uses_cached_pointer_location(true, 2000, 100, 1920, 1080, 0));
+  EXPECT_FALSE(macos_backend_uses_cached_pointer_location(true, 100, 100, 1920, 1080, -1));
+}
+
 TEST_F(MacosBackendTest, IdentifiesModifierKeys) {
   EXPECT_TRUE(lvh::detail::test::macos_backend_is_modifier_key(0x10));
   EXPECT_TRUE(lvh::detail::test::macos_backend_is_modifier_key(0x11));

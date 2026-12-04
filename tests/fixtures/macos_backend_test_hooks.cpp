@@ -253,6 +253,10 @@ namespace lvh::detail::test {
     return macos::us_english_character(key_code, shifted);
   }
 
+  bool macos_backend_uses_cached_pointer_location(bool has_cache, double x, double y, double width, double height, int age_ms) {
+    return macos::use_cached_pointer_location(has_cache, CGPointMake(x, y), CGRectMake(0, 0, width, height), std::chrono::milliseconds(age_ms));
+  }
+
   bool macos_backend_is_modifier_key(KeyboardKeyCode key_code) {
     const auto mapped = macos::macos_key_code(key_code);
     if (!mapped) {

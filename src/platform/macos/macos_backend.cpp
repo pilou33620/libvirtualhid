@@ -28,6 +28,7 @@ namespace lvh::detail {
   namespace macos {
 
     constexpr auto multi_click_delay = std::chrono::milliseconds(500);  ///< Maximum double-click gap.
+    constexpr auto pointer_location_cache_lifetime = std::chrono::milliseconds(50);  ///< Reuse of the last posted pointer location.
     constexpr int wheel_delta = 120;  ///< Windows-style high-resolution wheel delta.
     constexpr double default_scrollwheel_scaling = 0.3125;  ///< Default macOS scroll speed slider position.
     constexpr int default_scroll_lines_per_detent = 5;  ///< Logical lines represented by one default wheel detent.
@@ -465,6 +466,25 @@ namespace lvh::detail {
      * @param viewport Consumer-selected viewport in CoreGraphics screen points, or zero dimensions for the main display.
      * @return Current CoreGraphics bounds used for mouse mapping and confinement.
      */
+    /**
+     * @brief Whether the last posted pointer location can stand in for a WindowServer query.
+     *
+     * Querying the cursor costs a WindowServer round trip on every motion event. The location the
+     * backend posted itself is reused while motion keeps flowing; after a pause, or once the
+     * viewport no longer contains it, the real cursor is read again so a local mouse move or a
+     * display change is picked up.
+     *
+     * @param has_cache Whether a location was posted before.
+     * @param cached Last posted location.
+     * @param bounds Current viewport bounds.
+     * @param age Time since that location was posted.
+     * @return true to reuse the cached location.
+     */
+    inline bool use_cached_pointer_location(bool has_cache, CGPoint cached, CGRect bounds, std::chrono::steady_clock::duration age) {
+      return has_cache && age >= std::chrono::steady_clock::duration::zero() && age < pointer_location_cache_lifetime &&
+             CGRectContainsPoint(bounds, cached);
+    }
+
     inline CGRect mouse_viewport_bounds(const PointerViewport &viewport) {
       if (viewport.width > 0 && viewport.height > 0) {
         return CGRect {
@@ -917,7 +937,7 @@ namespace lvh::detail {
         CGPoint raw_location,
         CGPoint previous_location,
         int click_count
-      ) const {
+      ) {
         const auto location = CGPoint {
           std::clamp(raw_location.x, viewport_bounds_.origin.x, viewport_bounds_.origin.x + viewport_bounds_.size.width - 1),
           std::clamp(raw_location.y, viewport_bounds_.origin.y, viewport_bounds_.origin.y + viewport_bounds_.size.height - 1)
@@ -940,11 +960,26 @@ namespace lvh::detail {
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
         CGWarpMouseCursorPosition(location);
+        posted_location_ = location;
+        posted_at_ = std::chrono::steady_clock::now();
         return OperationStatus::success();
       }
 
+      /**
+       * @brief Pointer location for a motion event, reusing the last posted one while motion flows.
+       *
+       * @return Current pointer location.
+       */
+      CGPoint motion_location() const {
+        if (posted_location_ &&
+            use_cached_pointer_location(true, *posted_location_, viewport_bounds_, std::chrono::steady_clock::now() - posted_at_)) {
+          return *posted_location_;
+        }
+        return current_location();
+      }
+
       OperationStatus submit_relative_motion(std::int32_t delta_x, std::int32_t delta_y) {
-        const auto current = current_location();
+        const auto current = motion_location();
         const auto location = CGPoint {current.x + delta_x, current.y + delta_y};
         const auto motion = macos_mouse_motion(mouse_down_);
         return post_mouse(motion.button, motion.event_type, location, current, 0);
@@ -953,7 +988,7 @@ namespace lvh::detail {
       OperationStatus submit_absolute_motion(const MouseEvent &event) {
         const auto location = absolute_mouse_location(event, viewport_bounds_);
         const auto motion = macos_mouse_motion(mouse_down_);
-        return post_mouse(motion.button, motion.event_type, location, current_location(), 0);
+        return post_mouse(motion.button, motion.event_type, location, motion_location(), 0);
       }
 
       /**
@@ -1008,6 +1043,8 @@ namespace lvh::detail {
       CGRect viewport_bounds_ {};  ///< CoreGraphics bounds resolved for the current mouse submission.
       std::array<bool, 3> mouse_down_ {};
       std::array<std::array<std::chrono::steady_clock::time_point, 2>, 3> last_mouse_event_ {};
+      std::optional<CGPoint> posted_location_;  ///< Last location this mouse posted, clamped to the viewport.
+      std::chrono::steady_clock::time_point posted_at_ {};  ///< When posted_location_ was posted.
       std::mutex mutex_;
       bool open_ = true;
     };

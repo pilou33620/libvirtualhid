@@ -162,6 +162,19 @@ namespace lvh::detail::test {
   std::optional<std::uint16_t> macos_backend_us_english_character(KeyboardKeyCode key_code, bool shifted);
 
   /**
+   * @brief Check whether the last posted pointer location is reused instead of querying the cursor.
+   *
+   * @param has_cache Whether a location was posted before.
+   * @param x Cached horizontal location.
+   * @param y Cached vertical location.
+   * @param width Viewport width, with the viewport origin at zero.
+   * @param height Viewport height.
+   * @param age_ms Milliseconds since the location was posted.
+   * @return true when the cached location is reused.
+   */
+  bool macos_backend_uses_cached_pointer_location(bool has_cache, double x, double y, double width, double height, int age_ms);
+
+  /**
    * @brief Resolve the flags the macOS backend adds to a key event for the key itself.
    *
    * @param key_code Portable key code.
