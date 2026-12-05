@@ -204,6 +204,50 @@ TEST_F(MacosBackendTest, TogglesCapsLockOnPress) {
   EXPECT_EQ(events[3].flags & caps, 0U);
 }
 
+TEST_F(MacosBackendTest, SyncsCapsLockWithSystemState) {
+  using lvh::detail::test::macos_backend_key_events;
+  constexpr std::uint64_t caps = kCGEventFlagMaskAlphaShift;
+
+  lvh::detail::test::MacosSystemCapsLock system {.available = true, .state = true};
+  const auto events = macos_backend_key_events(
+    {
+      {0x41, true},  // VKEY_A down: adopts the system Caps Lock
+      {0x14, true},  // VKEY_CAPITAL down: off
+      {0x14, true},  // VKEY_CAPITAL down: on
+    },
+    &system
+  );
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_EQ(events[0].flags & caps, caps);
+  EXPECT_EQ(events[1].tracked_flags & caps, 0U);
+  EXPECT_EQ(events[2].tracked_flags & caps, caps);
+  EXPECT_TRUE(system.state);
+  EXPECT_EQ(system.set_calls, 2U);
+  EXPECT_EQ(system.closes, 1U);
+}
+
+TEST_F(MacosBackendTest, KeepsSyntheticCapsLockWithoutSystemConnection) {
+  using lvh::detail::test::macos_backend_key_events;
+  constexpr std::uint64_t caps = kCGEventFlagMaskAlphaShift;
+
+  lvh::detail::test::MacosSystemCapsLock system {.available = false, .state = true};
+  const auto events = macos_backend_key_events({{0x41, true}, {0x14, true}}, &system);
+  ASSERT_EQ(events.size(), 2U);
+  EXPECT_EQ(events[0].flags & caps, 0U);
+  EXPECT_EQ(events[1].tracked_flags & caps, caps);
+  EXPECT_EQ(system.set_calls, 0U);
+  EXPECT_EQ(system.closes, 0U);
+}
+
+TEST_F(MacosBackendTest, SwapsIsoSectionAndGraveForIsoKeyboards) {
+  using lvh::detail::test::macos_backend_iso_adjusted_key_code;
+  EXPECT_EQ(macos_backend_iso_adjusted_key_code(kVK_ISO_Section, false), kVK_ISO_Section);
+  EXPECT_EQ(macos_backend_iso_adjusted_key_code(kVK_ANSI_Grave, false), kVK_ANSI_Grave);
+  EXPECT_EQ(macos_backend_iso_adjusted_key_code(kVK_ISO_Section, true), kVK_ANSI_Grave);
+  EXPECT_EQ(macos_backend_iso_adjusted_key_code(kVK_ANSI_Grave, true), kVK_ISO_Section);
+  EXPECT_EQ(macos_backend_iso_adjusted_key_code(kVK_ANSI_A, true), kVK_ANSI_A);
+}
+
 TEST_F(MacosBackendTest, BuildsKeypadEventsWithNumericPadFlag) {
   using lvh::detail::test::macos_backend_key_events;
   constexpr std::uint64_t fn = kCGEventFlagMaskSecondaryFn;

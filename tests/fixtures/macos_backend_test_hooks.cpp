@@ -23,7 +23,10 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
+#include <mach/mach.h>
 
 namespace {
 
@@ -203,6 +206,53 @@ namespace {
     return kCGErrorSuccess;
   }
 
+  /**
+   * @brief Access the scoped IOHIDSystem Caps Lock stand-in for the calling thread.
+   *
+   * Without one the backend finds no IOHIDSystem service, so tests never touch the host's Caps Lock.
+   *
+   * @return Reference to the scoped stand-in pointer, or a null pointer when none is active.
+   */
+  lvh::detail::test::MacosSystemCapsLock *&system_caps_lock() {
+    static thread_local lvh::detail::test::MacosSystemCapsLock *system = nullptr;
+    return system;
+  }
+
+  constexpr io_service_t fake_hid_system_service = 0x4853;  ///< Fake IOHIDSystem service handle, never sent to the kernel.
+  constexpr io_connect_t fake_hid_system_connect = 0x4843;  ///< Fake IOHIDSystem connection handle, never sent to the kernel.
+
+  io_service_t caps_lock_matching_service(mach_port_t /*main_port*/, CFDictionaryRef matching) {
+    if (matching) {
+      CFRelease(matching);  // The real call consumes the matching dictionary.
+    }
+    return system_caps_lock() && system_caps_lock()->available ? fake_hid_system_service : IO_OBJECT_NULL;
+  }
+
+  kern_return_t caps_lock_service_open(io_service_t /*service*/, task_port_t /*owning_task*/, uint32_t /*type*/, io_connect_t *connect) {
+    *connect = fake_hid_system_connect;
+    return KERN_SUCCESS;
+  }
+
+  kern_return_t caps_lock_object_release(io_object_t /*object*/) {
+    return KERN_SUCCESS;
+  }
+
+  kern_return_t caps_lock_service_close(io_connect_t /*connect*/) {
+    ++system_caps_lock()->closes;
+    return KERN_SUCCESS;
+  }
+
+  kern_return_t caps_lock_get_state(io_connect_t /*handle*/, int /*selector*/, bool *state) {
+    *state = system_caps_lock()->state;
+    return KERN_SUCCESS;
+  }
+
+  kern_return_t caps_lock_set_state(io_connect_t /*handle*/, int /*selector*/, bool state) {
+    system_caps_lock()->state = state;
+    ++system_caps_lock()->set_calls;
+    return KERN_SUCCESS;
+  }
+
 }  // namespace
 
 // Load the backend's dependencies before these macros, then compile it in a
@@ -217,9 +267,21 @@ namespace {
 #define CGWarpMouseCursorPosition mouse_warp_cursor_position
 #define CGSessionCopyCurrentDictionary mouse_session_dictionary
 #define CGEventSourceCreate mouse_create_event_source
+#define IOServiceGetMatchingService caps_lock_matching_service
+#define IOServiceOpen caps_lock_service_open
+#define IOObjectRelease caps_lock_object_release
+#define IOServiceClose caps_lock_service_close
+#define IOHIDGetModifierLockState caps_lock_get_state
+#define IOHIDSetModifierLockState caps_lock_set_state
 #define create_platform_backend create_platform_backend_for_macos_backend_test_hooks
 #include "../../src/platform/macos/macos_backend.cpp"
 #undef create_platform_backend
+#undef IOHIDSetModifierLockState
+#undef IOHIDGetModifierLockState
+#undef IOServiceClose
+#undef IOObjectRelease
+#undef IOServiceOpen
+#undef IOServiceGetMatchingService
 #undef CGEventSourceCreate
 #undef CGSessionCopyCurrentDictionary
 #undef CGWarpMouseCursorPosition
@@ -271,6 +333,10 @@ namespace lvh::detail::test {
     return macos::modifier_flags_for_key(*mapped, flags);
   }
 
+  std::uint16_t macos_backend_iso_adjusted_key_code(std::uint16_t key, bool iso_keyboard) {
+    return macos::iso_adjusted_key_code(key, iso_keyboard);
+  }
+
   std::uint64_t macos_backend_implicit_key_flags(KeyboardKeyCode key_code) {
     const auto mapped = macos::macos_key_code(key_code);
     if (!mapped) {
@@ -280,30 +346,38 @@ namespace lvh::detail::test {
     return static_cast<std::uint64_t>(macos::implicit_key_flags(*mapped));
   }
 
-  std::vector<MacosKeyEventResult> macos_backend_key_events(const std::vector<std::pair<KeyboardKeyCode, bool>> &transitions) {
-    macos::MacosInputState state;
-    std::lock_guard lock {state.keyboard_mutex};
-
+  std::vector<MacosKeyEventResult> macos_backend_key_events(
+    const std::vector<std::pair<KeyboardKeyCode, bool>> &transitions,
+    MacosSystemCapsLock *system
+  ) {
+    system_caps_lock() = system;
     std::vector<MacosKeyEventResult> results;
-    for (const auto &[key_code, pressed] : transitions) {
-      const auto mapped = macos::macos_key_code(key_code);
-      if (!mapped) {
-        continue;
-      }
+    {
+      // The state closes its IOHIDSystem connection on destruction, while the stand-in is still active.
+      macos::MacosInputState state;
+      std::lock_guard lock {state.keyboard_mutex};
 
-      const auto event = macos::create_keyboard_event(state, *mapped, pressed);
-      if (!event) {
-        continue;
-      }
+      for (const auto &[key_code, pressed] : transitions) {
+        const auto mapped = macos::macos_key_code(key_code);
+        if (!mapped) {
+          continue;
+        }
 
-      results.push_back({
-        .event_type = static_cast<std::uint32_t>(CGEventGetType(event)),
-        .key_code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode),
-        .flags = static_cast<std::uint64_t>(CGEventGetFlags(event)),
-        .tracked_flags = static_cast<std::uint64_t>(state.keyboard_flags),
-      });
-      CFRelease(event);
+        const auto event = macos::create_keyboard_event(state, *mapped, pressed);
+        if (!event) {
+          continue;
+        }
+
+        results.push_back({
+          .event_type = static_cast<std::uint32_t>(CGEventGetType(event)),
+          .key_code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode),
+          .flags = static_cast<std::uint64_t>(CGEventGetFlags(event)),
+          .tracked_flags = static_cast<std::uint64_t>(state.keyboard_flags),
+        });
+        CFRelease(event);
+      }
     }
+    system_caps_lock() = nullptr;
 
     return results;
   }

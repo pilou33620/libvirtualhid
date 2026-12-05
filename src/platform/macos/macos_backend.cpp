@@ -18,7 +18,10 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
+#include <mach/mach.h>
 
 // local includes
 #include "core/backend.hpp"
@@ -203,7 +206,7 @@ namespace lvh::detail {
       result[152] = {0xDD /* VKEY_OEM_6 */, kVK_ANSI_RightBracket};
       result[153] = {0xDE /* VKEY_OEM_7 */, kVK_ANSI_Quote};
       result[154] = {0xDF /* VKEY_OEM_8 */, -1};
-      result[155] = {0xE2 /* VKEY_OEM_102 */, kVK_ISO_Section};  // Layouts swap 0x0A and kVK_ANSI_Grave only for ISO keyboard types; VK_OEM_3 typing @ shows our events use the ANSI tables, where 0x0A is the < key.
+      result[155] = {0xE2 /* VKEY_OEM_102 */, kVK_ISO_Section};  // ANSI positions: 0x0A is the < key; iso_adjusted_key_code swaps it with kVK_ANSI_Grave for ISO keyboard types.
       result[156] = {0xE5 /* VKEY_PROCESSKEY */, -1};
       result[157] = {0xE7 /* VKEY_PACKET */, -1};
       result[158] = {0xF6 /* VKEY_ATTN */, -1};
@@ -237,6 +240,40 @@ namespace lvh::detail {
       }
 
       return static_cast<CGKeyCode>(position->macos_key_code);
+    }
+
+    /**
+     * @brief Keycode to post so the layout types the character of the mapped key position.
+     *
+     * macOS swaps kVK_ISO_Section and kVK_ANSI_Grave when an event's keyboard type is ISO, so the
+     * map's ANSI positions are swapped back for ISO keyboard types.
+     *
+     * @param key macOS virtual key code from the map.
+     * @param iso_keyboard Whether the event carries an ISO keyboard type.
+     * @return macOS virtual key code to post.
+     */
+    inline CGKeyCode iso_adjusted_key_code(CGKeyCode key, bool iso_keyboard) {
+      if (iso_keyboard && key == kVK_ISO_Section) {
+        return kVK_ANSI_Grave;
+      }
+      if (iso_keyboard && key == kVK_ANSI_Grave) {
+        return kVK_ISO_Section;
+      }
+      return key;
+    }
+
+    /**
+     * @brief Whether keyboard events created from a source carry an ISO keyboard type.
+     *
+     * @param source CoreGraphics keyboard event source.
+     * @return `true` for an ISO keyboard type.
+     */
+    inline bool iso_keyboard_type(CGEventSourceRef source) {
+      auto keyboard_type = CGEventSourceGetKeyboardType(source);
+      if (keyboard_type == 0) {
+        keyboard_type = LMGetKbdType();
+      }
+      return KBGetLayoutType(static_cast<SInt16>(keyboard_type)) == kKeyboardISO;
     }
 
     /**
@@ -526,6 +563,9 @@ namespace lvh::detail {
       MacosInputState &operator=(MacosInputState &&) noexcept = delete;
 
       ~MacosInputState() {
+        if (hid_system) {
+          IOServiceClose(hid_system);
+        }
         if (keyboard_source) {
           CFRelease(keyboard_source);
         }
@@ -566,6 +606,44 @@ namespace lvh::detail {
         last_screen_locked = locked;
       }
 
+      /**
+       * @brief Adopt the system Caps Lock state once, opening the IOHIDSystem connection.
+       *
+       * Without the connection (no service or no permission) Caps Lock stays purely synthetic.
+       * The caller must hold `keyboard_mutex`.
+       */
+      void adopt_system_caps_lock() {
+        if (hid_system_checked) {
+          return;
+        }
+        hid_system_checked = true;
+
+        const io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching(kIOHIDSystemClass));
+        if (!service) {
+          return;
+        }
+        if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &hid_system) != KERN_SUCCESS) {
+          hid_system = IO_OBJECT_NULL;
+        }
+        IOObjectRelease(service);
+
+        bool caps_lock = false;
+        if (hid_system && IOHIDGetModifierLockState(hid_system, kIOHIDCapsLockState, &caps_lock) == KERN_SUCCESS && caps_lock) {
+          keyboard_flags |= kCGEventFlagMaskAlphaShift;
+        }
+      }
+
+      /**
+       * @brief Mirror the tracked Caps Lock state to the system lock state and LED, best effort.
+       *
+       * The caller must hold `keyboard_mutex`.
+       */
+      void sync_system_caps_lock() const {
+        if (hid_system) {
+          static_cast<void>(IOHIDSetModifierLockState(hid_system, kIOHIDCapsLockState, (keyboard_flags & kCGEventFlagMaskAlphaShift) != 0));
+        }
+      }
+
       std::mutex source_mutex;  ///< Guards `source` replacement across mouse devices.
       CGEventSourceRef source {};  ///< Mouse/scroll source with local-event suppression disabled.
       CGEventSourceRef keyboard_source {};  ///< CoreGraphics event source for keyboard events.
@@ -573,6 +651,8 @@ namespace lvh::detail {
       int scroll_lines_per_detent_value = default_scroll_lines_per_detent;  ///< Logical lines per wheel detent.
       CGEventFlags keyboard_flags {};  ///< Active modifier flags applied to mouse events.
       std::mutex keyboard_mutex;  ///< Guards shared keyboard modifier state.
+      io_connect_t hid_system = IO_OBJECT_NULL;  ///< IOHIDSystem connection for the system Caps Lock state, guarded by `keyboard_mutex`.
+      bool hid_system_checked = false;  ///< Whether opening `hid_system` was attempted, guarded by `keyboard_mutex`.
       std::chrono::steady_clock::time_point last_lock_check {};  ///< Last lock-state poll.
       bool last_screen_locked = false;  ///< Lock state the current `source` was created in.
 
@@ -614,6 +694,11 @@ namespace lvh::detail {
      * @return Event ready to post, or `nullptr` when CoreGraphics cannot create one. The caller releases it.
      */
     inline CGEventRef create_keyboard_event(MacosInputState &state, CGKeyCode key, bool pressed) {
+      state.adopt_system_caps_lock();
+      if (key == kVK_ISO_Section || key == kVK_ANSI_Grave) {
+        key = iso_adjusted_key_code(key, iso_keyboard_type(state.keyboard_source));
+      }
+
       const auto keyboard_event = CGEventCreateKeyboardEvent(state.keyboard_source, key, pressed);
       if (!keyboard_event) {
         return nullptr;
@@ -626,6 +711,7 @@ namespace lvh::detail {
         // Caps Lock toggles on press; the caller skips its release.
         if (pressed) {
           state.keyboard_flags ^= kCGEventFlagMaskAlphaShift;
+          state.sync_system_caps_lock();
         }
         CGEventSetType(keyboard_event, kCGEventFlagsChanged);
       } else if (modifier_flags_for_key(key, modifier_flags)) {

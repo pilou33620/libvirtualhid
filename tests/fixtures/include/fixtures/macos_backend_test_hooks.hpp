@@ -114,6 +114,16 @@ namespace lvh::detail::test {
   };
 
   /**
+   * @brief Stand-in for the IOHIDSystem Caps Lock state while building keyboard events.
+   */
+  struct MacosSystemCapsLock {
+    bool available = false;  ///< Whether the backend finds an IOHIDSystem service to open.
+    bool state = false;  ///< System Caps Lock state, read and written by the backend.
+    std::size_t set_calls {};  ///< System Caps Lock writes the backend made.
+    std::size_t closes {};  ///< IOHIDSystem connections the backend closed.
+  };
+
+  /**
    * @brief Result set for macOS backend lifecycle utility coverage.
    */
   struct MacosBackendUtilityResult {
@@ -192,12 +202,25 @@ namespace lvh::detail::test {
   std::uint64_t macos_backend_implicit_key_flags(KeyboardKeyCode key_code);
 
   /**
+   * @brief Resolve the keycode the macOS backend posts for a mapped key under a keyboard type.
+   *
+   * @param key macOS virtual key code from the backend map.
+   * @param iso_keyboard Whether the event carries an ISO keyboard type.
+   * @return macOS virtual key code to post.
+   */
+  std::uint16_t macos_backend_iso_adjusted_key_code(std::uint16_t key, bool iso_keyboard);
+
+  /**
    * @brief Build, without posting, the events the macOS backend would send for a key sequence.
    *
    * @param transitions Portable key codes paired with `true` for press and `false` for release.
+   * @param system Optional IOHIDSystem Caps Lock stand-in; without it the backend finds no IOHIDSystem service.
    * @return One result per transition whose key code the backend maps.
    */
-  std::vector<MacosKeyEventResult> macos_backend_key_events(const std::vector<std::pair<KeyboardKeyCode, bool>> &transitions);
+  std::vector<MacosKeyEventResult> macos_backend_key_events(
+    const std::vector<std::pair<KeyboardKeyCode, bool>> &transitions,
+    MacosSystemCapsLock *system = nullptr
+  );
 
   /**
    * @brief Convert a macOS scroll-wheel scaling value to lines per detent.
