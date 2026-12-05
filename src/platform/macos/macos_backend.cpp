@@ -607,29 +607,28 @@ namespace lvh::detail {
       }
 
       /**
-       * @brief Adopt the system Caps Lock state once, opening the IOHIDSystem connection.
+       * @brief Adopt the system Caps Lock state, opening the IOHIDSystem connection on first use.
        *
+       * Read on every key event, so a Caps Lock toggled on a keyboard plugged into the Mac is followed.
        * Without the connection (no service or no permission) Caps Lock stays purely synthetic.
        * The caller must hold `keyboard_mutex`.
        */
       void adopt_system_caps_lock() {
-        if (hid_system_checked) {
-          return;
+        if (!hid_system_checked) {
+          hid_system_checked = true;
+          const io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching(kIOHIDSystemClass));
+          if (!service) {
+            return;
+          }
+          if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &hid_system) != KERN_SUCCESS) {
+            hid_system = IO_OBJECT_NULL;
+          }
+          IOObjectRelease(service);
         }
-        hid_system_checked = true;
-
-        const io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching(kIOHIDSystemClass));
-        if (!service) {
-          return;
-        }
-        if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &hid_system) != KERN_SUCCESS) {
-          hid_system = IO_OBJECT_NULL;
-        }
-        IOObjectRelease(service);
 
         bool caps_lock = false;
-        if (hid_system && IOHIDGetModifierLockState(hid_system, kIOHIDCapsLockState, &caps_lock) == KERN_SUCCESS && caps_lock) {
-          keyboard_flags |= kCGEventFlagMaskAlphaShift;
+        if (hid_system && IOHIDGetModifierLockState(hid_system, kIOHIDCapsLockState, &caps_lock) == KERN_SUCCESS) {
+          keyboard_flags = caps_lock ? (keyboard_flags | kCGEventFlagMaskAlphaShift) : (keyboard_flags & ~kCGEventFlagMaskAlphaShift);
         }
       }
 
