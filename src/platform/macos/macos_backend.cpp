@@ -747,7 +747,10 @@ namespace lvh::detail {
         // Shortcuts match the key position, so leave Control, Command and Option chords untouched.
         constexpr CGEventFlags shortcut_flags = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate;
         if (!event.uses_normalized_key_code && (state_->keyboard_flags & shortcut_flags) == 0) {
-          if (const auto character = us_english_character(event.key_code, (state_->keyboard_flags & kCGEventFlagMaskShift) != 0)) {
+          // Caps Lock only changes letters (VK 'A'..'Z'), and Shift undoes it, as on a real US keyboard.
+          const bool shift = (state_->keyboard_flags & kCGEventFlagMaskShift) != 0;
+          const bool caps = (state_->keyboard_flags & kCGEventFlagMaskAlphaShift) != 0 && event.key_code >= 0x41 && event.key_code <= 0x5A;
+          if (const auto character = us_english_character(event.key_code, shift != caps)) {
             CGEventKeyboardSetUnicodeString(keyboard_event, 1, &*character);
           }
         }
