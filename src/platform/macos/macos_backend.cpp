@@ -203,7 +203,7 @@ namespace lvh::detail {
       result[152] = {0xDD /* VKEY_OEM_6 */, kVK_ANSI_RightBracket};
       result[153] = {0xDE /* VKEY_OEM_7 */, kVK_ANSI_Quote};
       result[154] = {0xDF /* VKEY_OEM_8 */, -1};
-      result[155] = {0xE2 /* VKEY_OEM_102 */, -1};
+      result[155] = {0xE2 /* VKEY_OEM_102 */, kVK_ISO_Section};  // Layouts swap 0x0A and kVK_ANSI_Grave only for ISO keyboard types; VK_OEM_3 typing @ shows our events use the ANSI tables, where 0x0A is the < key.
       result[156] = {0xE5 /* VKEY_PROCESSKEY */, -1};
       result[157] = {0xE7 /* VKEY_PACKET */, -1};
       result[158] = {0xF6 /* VKEY_ATTN */, -1};
@@ -470,14 +470,14 @@ namespace lvh::detail {
      * @brief Whether the last posted pointer location can stand in for a WindowServer query.
      *
      * Querying the cursor costs a WindowServer round trip on every motion event. The location the
-     * backend posted itself is reused while motion keeps flowing; after a pause, or once the
-     * viewport no longer contains it, the real cursor is read again so a local mouse move or a
-     * display change is picked up.
+     * backend posted itself is reused for a short while after each real read; the real cursor is
+     * read again once that read is too old, or once the viewport no longer contains the location,
+     * so a game warp, a local mouse move or a display change is picked up within the lifetime.
      *
      * @param has_cache Whether a location was posted before.
      * @param cached Last posted location.
      * @param bounds Current viewport bounds.
-     * @param age Time since that location was posted.
+     * @param age Time since the real cursor was last read.
      * @return true to reuse the cached location.
      */
     inline bool use_cached_pointer_location(bool has_cache, CGPoint cached, CGRect bounds, std::chrono::steady_clock::duration age) {
@@ -622,7 +622,13 @@ namespace lvh::detail {
       CGEventSetIntegerValueField(keyboard_event, kCGKeyboardEventKeycode, key);
 
       ModifierFlags modifier_flags;
-      if (modifier_flags_for_key(key, modifier_flags)) {
+      if (key == kVK_CapsLock) {
+        // Caps Lock toggles on press; the caller skips its release.
+        if (pressed) {
+          state.keyboard_flags ^= kCGEventFlagMaskAlphaShift;
+        }
+        CGEventSetType(keyboard_event, kCGEventFlagsChanged);
+      } else if (modifier_flags_for_key(key, modifier_flags)) {
         if (pressed) {
           state.keyboard_flags |= modifier_flags.generic | modifier_flags.device;
         } else {
@@ -684,6 +690,24 @@ namespace lvh::detail {
     }
 
     /**
+     * @brief Length of the next text chunk a single keyboard event can carry.
+     *
+     * macOS keeps only the first 20 UTF-16 units of a keyboard event's Unicode string.
+     *
+     * @param characters UTF-16 text.
+     * @param offset Start of the chunk.
+     * @return Number of units to send, never splitting a surrogate pair.
+     */
+    inline std::size_t unicode_chunk_length(const std::vector<UniChar> &characters, std::size_t offset) {
+      constexpr std::size_t max_unicode_string_length = 20;
+      auto count = std::min(max_unicode_string_length, characters.size() - offset);
+      if (offset + count < characters.size() && CFStringIsSurrogateHighCharacter(characters[offset + count - 1])) {
+        --count;
+      }
+      return count;
+    }
+
+    /**
      * @brief Backend keyboard backed by CoreGraphics keyboard events.
      */
     class MacosKeyboard final: public BackendKeyboard {
@@ -703,7 +727,8 @@ namespace lvh::detail {
         }
 
         const auto key = macos_key_code(event.key_code);
-        if (!key) {
+        // Caps Lock only toggles on press, so its release posts nothing.
+        if (!key || (*key == kVK_CapsLock && !event.pressed)) {
           return OperationStatus::success();
         }
 
@@ -719,7 +744,9 @@ namespace lvh::detail {
 
         // A non-normalized key names the character to type, not a US key position: on a non-US layout
         // such as AZERTY the position would type another character, so attach the intended character.
-        if (!event.uses_normalized_key_code) {
+        // Shortcuts match the key position, so leave Control, Command and Option chords untouched.
+        constexpr CGEventFlags shortcut_flags = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate;
+        if (!event.uses_normalized_key_code && (state_->keyboard_flags & shortcut_flags) == 0) {
           if (const auto character = us_english_character(event.key_code, (state_->keyboard_flags & kCGEventFlagMaskShift) != 0)) {
             CGEventKeyboardSetUnicodeString(keyboard_event, 1, &*character);
           }
@@ -760,26 +787,30 @@ namespace lvh::detail {
         CFStringGetCharacters(text, CFRangeMake(0, length), characters.data());
         CFRelease(text);
 
-        const auto key_down = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, true);
-        if (!key_down) {
-          return OperationStatus::failure(backend_failure, "create macOS keyboard text key-down event");
-        }
-
-        const auto key_up = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, false);
-        if (!key_up) {
-          CFRelease(key_down);
-          return OperationStatus::failure(backend_failure, "create macOS keyboard text key-up event");
-        }
-
         std::lock_guard lock {state_->keyboard_mutex};
-        CGEventKeyboardSetUnicodeString(key_down, characters.size(), characters.data());
-        CGEventKeyboardSetUnicodeString(key_up, characters.size(), characters.data());
-        CGEventSetFlags(key_down, state_->keyboard_flags);
-        CGEventSetFlags(key_up, state_->keyboard_flags);
-        CGEventPost(kCGSessionEventTap, key_down);
-        CGEventPost(kCGSessionEventTap, key_up);
-        CFRelease(key_down);
-        CFRelease(key_up);
+        for (std::size_t offset = 0; offset < characters.size();) {
+          const auto count = unicode_chunk_length(characters, offset);
+          const auto key_down = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, true);
+          if (!key_down) {
+            return OperationStatus::failure(backend_failure, "create macOS keyboard text key-down event");
+          }
+
+          const auto key_up = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, false);
+          if (!key_up) {
+            CFRelease(key_down);
+            return OperationStatus::failure(backend_failure, "create macOS keyboard text key-up event");
+          }
+
+          CGEventKeyboardSetUnicodeString(key_down, count, characters.data() + offset);
+          CGEventKeyboardSetUnicodeString(key_up, count, characters.data() + offset);
+          CGEventSetFlags(key_down, state_->keyboard_flags);
+          CGEventSetFlags(key_up, state_->keyboard_flags);
+          CGEventPost(kCGSessionEventTap, key_down);
+          CGEventPost(kCGSessionEventTap, key_up);
+          CFRelease(key_down);
+          CFRelease(key_up);
+          offset += count;
+        }
         return OperationStatus::success();
       }
 
@@ -961,20 +992,20 @@ namespace lvh::detail {
         CFRelease(event);
         CGWarpMouseCursorPosition(location);
         posted_location_ = location;
-        posted_at_ = std::chrono::steady_clock::now();
         return OperationStatus::success();
       }
 
       /**
-       * @brief Pointer location for a motion event, reusing the last posted one while motion flows.
+       * @brief Pointer location for a motion event, reusing the last posted one shortly after a real read.
        *
        * @return Current pointer location.
        */
       CGPoint motion_location() const {
-        if (posted_location_ &&
-            use_cached_pointer_location(true, *posted_location_, viewport_bounds_, std::chrono::steady_clock::now() - posted_at_)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (posted_location_ && use_cached_pointer_location(true, *posted_location_, viewport_bounds_, now - queried_at_)) {
           return *posted_location_;
         }
+        queried_at_ = now;
         return current_location();
       }
 
@@ -1006,14 +1037,20 @@ namespace lvh::detail {
         }
 
         const auto now = std::chrono::steady_clock::now();
-        const auto release_index = event.pressed ? 0U : 1U;
         const auto mouse_position = current_location();
-        const auto click_count = now < last_mouse_event_[button->index][release_index] + multi_click_delay ? 2 : 1;
+        // A press within the delay of the previous press continues the sequence; the release reports the press count.
+        auto click_count = std::max(click_counts_[button->index], 1);
+        if (event.pressed) {
+          click_count = now < last_press_[button->index] + multi_click_delay ? click_counts_[button->index] + 1 : 1;
+        }
 
         const auto status = post_mouse(button->button, event.pressed ? button->down_event : button->up_event, mouse_position, mouse_position, click_count);
         if (status.ok()) {
           mouse_down_[button->index] = event.pressed;
-          last_mouse_event_[button->index][release_index] = now;
+          if (event.pressed) {
+            last_press_[button->index] = now;
+            click_counts_[button->index] = click_count;
+          }
         }
         return status;
       }
@@ -1033,6 +1070,10 @@ namespace lvh::detail {
         }
 
         CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1);
+        {
+          std::lock_guard lock {state_->keyboard_mutex};
+          CGEventSetFlags(event, state_->keyboard_flags);
+        }
         CGEventPost(kCGHIDEventTap, event);
         CFRelease(event);
         return OperationStatus::success();
@@ -1042,9 +1083,10 @@ namespace lvh::detail {
       PointerViewport viewport_;  ///< Requested screen geometry, with zero dimensions selecting the current main display.
       CGRect viewport_bounds_ {};  ///< CoreGraphics bounds resolved for the current mouse submission.
       std::array<bool, 3> mouse_down_ {};
-      std::array<std::array<std::chrono::steady_clock::time_point, 2>, 3> last_mouse_event_ {};
+      std::array<std::chrono::steady_clock::time_point, 3> last_press_ {};  ///< Last successful press per button.
+      std::array<int, 3> click_counts_ {};  ///< Click count of the last successful press per button.
       std::optional<CGPoint> posted_location_;  ///< Last location this mouse posted, clamped to the viewport.
-      std::chrono::steady_clock::time_point posted_at_ {};  ///< When posted_location_ was posted.
+      mutable std::chrono::steady_clock::time_point queried_at_ {};  ///< Last real cursor read for motion, bounding the cache age.
       std::mutex mutex_;
       bool open_ = true;
     };

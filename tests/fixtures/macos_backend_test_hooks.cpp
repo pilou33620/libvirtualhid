@@ -257,6 +257,10 @@ namespace lvh::detail::test {
     return macos::use_cached_pointer_location(has_cache, CGPointMake(x, y), CGRectMake(0, 0, width, height), std::chrono::milliseconds(age_ms));
   }
 
+  std::size_t macos_backend_unicode_chunk_length(const std::vector<std::uint16_t> &characters, std::size_t offset) {
+    return macos::unicode_chunk_length(std::vector<UniChar>(characters.begin(), characters.end()), offset);
+  }
+
   bool macos_backend_is_modifier_key(KeyboardKeyCode key_code) {
     const auto mapped = macos::macos_key_code(key_code);
     if (!mapped) {

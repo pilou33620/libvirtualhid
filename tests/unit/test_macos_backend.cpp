@@ -53,8 +53,26 @@ TEST_F(MacosBackendTest, TranslatesKeyboardKeys) {
   EXPECT_EQ(lvh::detail::test::macos_backend_key_code(0xBB), kVK_ANSI_Equal);
   EXPECT_EQ(lvh::detail::test::macos_backend_key_code(0xBD), kVK_ANSI_Minus);
   EXPECT_EQ(lvh::detail::test::macos_backend_key_code(0xDE), kVK_ANSI_Quote);
+  EXPECT_EQ(lvh::detail::test::macos_backend_key_code(0xC0), kVK_ANSI_Grave);
+  EXPECT_EQ(lvh::detail::test::macos_backend_key_code(0xE2), kVK_ISO_Section);
   EXPECT_FALSE(lvh::detail::test::macos_backend_key_code(0x13).has_value());
   EXPECT_FALSE(lvh::detail::test::macos_backend_key_code(0xFFFF).has_value());
+}
+
+TEST_F(MacosBackendTest, SplitsTextIntoKeyboardEventChunks) {
+  using lvh::detail::test::macos_backend_unicode_chunk_length;
+  const std::vector<std::uint16_t> short_text(5, u'a');
+  EXPECT_EQ(macos_backend_unicode_chunk_length(short_text, 0), 5U);
+
+  std::vector<std::uint16_t> long_text(45, u'a');
+  EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 0), 20U);
+  EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 40), 5U);
+
+  // A surrogate pair straddling the limit moves whole to the next chunk.
+  long_text[19] = 0xD83D;
+  long_text[20] = 0xDE00;
+  EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 0), 19U);
+  EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 19), 20U);
 }
 
 TEST_F(MacosBackendTest, MapsVirtualKeysToUsEnglishCharacters) {
@@ -162,6 +180,28 @@ TEST_F(MacosBackendTest, BuildsControlArrowEventsWithFnFlags) {
   EXPECT_EQ(events[5].event_type, kCGEventFlagsChanged);
   EXPECT_EQ(events[5].flags & checked, 0U);
   EXPECT_EQ(events[5].tracked_flags & checked, 0U);
+}
+
+TEST_F(MacosBackendTest, TogglesCapsLockOnPress) {
+  using lvh::detail::test::macos_backend_key_events;
+  constexpr std::uint64_t caps = kCGEventFlagMaskAlphaShift;
+
+  const auto events = macos_backend_key_events({
+    {0x14, true},  // VKEY_CAPITAL down: on
+    {0x41, true},  // VKEY_A down
+    {0x14, true},  // VKEY_CAPITAL down: off
+    {0x41, true},  // VKEY_A down
+  });
+  ASSERT_EQ(events.size(), 4U);
+  EXPECT_EQ(events[0].event_type, kCGEventFlagsChanged);
+  EXPECT_EQ(events[0].key_code, kVK_CapsLock);
+  EXPECT_EQ(events[0].flags & caps, caps);
+  EXPECT_EQ(events[0].tracked_flags & caps, caps);
+  EXPECT_EQ(events[1].event_type, kCGEventKeyDown);
+  EXPECT_EQ(events[1].flags & caps, caps);
+  EXPECT_EQ(events[2].event_type, kCGEventFlagsChanged);
+  EXPECT_EQ(events[2].flags & caps, 0U);
+  EXPECT_EQ(events[3].flags & caps, 0U);
 }
 
 TEST_F(MacosBackendTest, BuildsKeypadEventsWithNumericPadFlag) {
@@ -425,6 +465,40 @@ TEST_F(MacosBackendTest, PostsFreshMouseEventsAfterAgedCursorSnapshots) {
   EXPECT_DOUBLE_EQ(result.events[4].location.y, 219);
   EXPECT_DOUBLE_EQ(result.events[4].delta.x, 170);
   EXPECT_DOUBLE_EQ(result.events[4].delta.y, 160);
+}
+
+TEST_F(MacosBackendTest, CountsTripleClicks) {
+  using enum lvh::MouseEventKind;
+
+  const auto result = lvh::detail::test::macos_backend_mouse_events({
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = true},
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = false},
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = true},
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = false},
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = true},
+    {.kind = button, .button = lvh::MouseButton::left, .pressed = false},
+    {.kind = button, .button = lvh::MouseButton::right, .pressed = true},
+  });
+
+  ASSERT_EQ(result.events.size(), 7U);
+  const std::array<std::int64_t, 7> expected {1, 1, 2, 2, 3, 3, 1};
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    EXPECT_EQ(result.events[index].click_count, expected[index]) << index;
+  }
+}
+
+TEST_F(MacosBackendTest, AppliesModifierFlagsToScrollEvents) {
+  using enum lvh::MouseEventKind;
+
+  const auto result = lvh::detail::test::macos_backend_mouse_events({
+    {.kind = vertical_scroll, .high_resolution_scroll = 120},
+  });
+
+  ASSERT_EQ(result.statuses.size(), 1U);
+  ASSERT_TRUE(result.statuses[0].ok()) << result.statuses[0].message();
+  ASSERT_EQ(result.events.size(), 1U);
+  EXPECT_EQ(result.events[0].event_type, kCGEventScrollWheel);
+  EXPECT_EQ(result.events[0].flags & (kCGEventFlagMaskShift | kCGEventFlagMaskControl), kCGEventFlagMaskShift | kCGEventFlagMaskControl);
 }
 
 TEST_F(MacosBackendTest, PreservesRightAndMiddleButtonDragMetadataOnFreshEvents) {

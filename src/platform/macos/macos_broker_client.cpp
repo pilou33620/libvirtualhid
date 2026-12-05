@@ -168,6 +168,9 @@ namespace lvh::detail {
         }
         {
           std::lock_guard lock {mutex_};
+          if (disconnected_) {
+            return OperationStatus::failure(ErrorCode::backend_unavailable, "macOS broker connection closed");
+          }
           response_ready_ = false;
         }
         if (!macos_broker::send_message(fd_, request)) {
@@ -178,9 +181,13 @@ namespace lvh::detail {
         macos_broker::Message response;
         {
           std::unique_lock lock {mutex_};
-          timed_out = !response_condition_.wait_for(lock, std::chrono::seconds {10}, [this] {
+          // A late report is useless and the wait blocks the caller's input thread, so give up quickly.
+          timed_out = !response_condition_.wait_for(lock, std::chrono::seconds {1}, [this] {
             return response_ready_ || disconnected_;
           });
+          if (timed_out) {
+            disconnected_ = true;
+          }
           response_ready = response_ready_;
           if (response_ready) {
             response = response_;
@@ -232,14 +239,15 @@ namespace lvh::detail {
       DeviceProfile profile_;
       bool xbox_transport_;
       std::shared_ptr<CallbackState> callback_state_ = std::make_shared<CallbackState>();
-      std::jthread reader_;
-      std::jthread callback_thread_;
       std::mutex call_mutex_;
       std::mutex mutex_;
       std::condition_variable response_condition_;
       macos_broker::Message response_;
       bool response_ready_ = false;
       bool disconnected_ = false;
+      // The threads start in the constructor and use the members above: declared last, they are constructed after them and destroyed before them.
+      std::jthread reader_;
+      std::jthread callback_thread_;
     };
 
     LicenseResult license_call(macos_broker::Message request) {

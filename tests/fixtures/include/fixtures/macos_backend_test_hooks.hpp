@@ -169,10 +169,19 @@ namespace lvh::detail::test {
    * @param y Cached vertical location.
    * @param width Viewport width, with the viewport origin at zero.
    * @param height Viewport height.
-   * @param age_ms Milliseconds since the location was posted.
+   * @param age_ms Milliseconds since the real cursor was last read.
    * @return true when the cached location is reused.
    */
   bool macos_backend_uses_cached_pointer_location(bool has_cache, double x, double y, double width, double height, int age_ms);
+
+  /**
+   * @brief Length of the next text chunk the macOS backend sends in one keyboard event.
+   *
+   * @param characters UTF-16 text.
+   * @param offset Start of the chunk.
+   * @return Number of UTF-16 units in the chunk.
+   */
+  std::size_t macos_backend_unicode_chunk_length(const std::vector<std::uint16_t> &characters, std::size_t offset);
 
   /**
    * @brief Resolve the flags the macOS backend adds to a key event for the key itself.
