@@ -181,8 +181,9 @@ namespace lvh::detail {
         macos_broker::Message response;
         {
           std::unique_lock lock {mutex_};
-          // A late report is useless and the wait blocks the caller's input thread, so give up quickly.
-          timed_out = !response_condition_.wait_for(lock, std::chrono::seconds {1}, [this] {
+          // A timeout drops the broker for good (the caller then falls back to keyboard/mouse emulation),
+          // so allow for a briefly busy broker instead of giving up after one slow report.
+          timed_out = !response_condition_.wait_for(lock, std::chrono::seconds {5}, [this] {
             return response_ready_ || disconnected_;
           });
           if (timed_out) {
