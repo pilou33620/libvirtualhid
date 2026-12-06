@@ -16,6 +16,7 @@
 
 // platform includes
 #include <Carbon/Carbon.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 
 /**
  * @brief Test fixture for macOS backend internals.
@@ -73,6 +74,34 @@ TEST_F(MacosBackendTest, SplitsTextIntoKeyboardEventChunks) {
   long_text[20] = 0xDE00;
   EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 0), 19U);
   EXPECT_EQ(macos_backend_unicode_chunk_length(long_text, 19), 20U);
+}
+
+TEST_F(MacosBackendTest, SendsLayoutTypableCharactersOnTheirOwnKey) {
+  using lvh::detail::test::macos_backend_text_chunk_length;
+  // 'a' and 'e' are typable; the emoji and the CJK character are not.
+  const std::vector<std::uint16_t> typable {u'a', u'e'};
+  const std::vector<std::uint16_t> text {u'a', 0x4E2D, 0xD83D, 0xDE00, u'e', 0x4E2D};
+  EXPECT_EQ(macos_backend_text_chunk_length(text, 0, typable), 1U);
+  EXPECT_EQ(macos_backend_text_chunk_length(text, 1, typable), 3U);
+  EXPECT_EQ(macos_backend_text_chunk_length(text, 4, typable), 1U);
+  EXPECT_EQ(macos_backend_text_chunk_length(text, 5, typable), 1U);
+
+  // Without a layout the chunks match the plain Unicode chunks.
+  const std::vector<std::uint16_t> long_text(25, u'a');
+  EXPECT_EQ(macos_backend_text_chunk_length(long_text, 0, {}), 20U);
+}
+
+TEST_F(MacosBackendTest, ReplacesShiftOptionAndCapsLockForLayoutKeys) {
+  using lvh::detail::test::macos_backend_layout_key_flags;
+  constexpr std::uint64_t shift = kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK;
+  constexpr std::uint64_t option = kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK;
+  constexpr std::uint64_t right_shift_caps = kCGEventFlagMaskShift | NX_DEVICERSHIFTKEYMASK | kCGEventFlagMaskAlphaShift;
+  constexpr std::uint64_t other = kCGEventFlagMaskNonCoalesced;
+
+  EXPECT_EQ(macos_backend_layout_key_flags(right_shift_caps | other, false, false), other);
+  EXPECT_EQ(macos_backend_layout_key_flags(other, true, false), shift | other);
+  EXPECT_EQ(macos_backend_layout_key_flags(right_shift_caps, true, true), shift | option);
+  EXPECT_EQ(macos_backend_layout_key_flags(option, false, false), 0U);
 }
 
 TEST_F(MacosBackendTest, MapsVirtualKeysToUsEnglishCharacters) {

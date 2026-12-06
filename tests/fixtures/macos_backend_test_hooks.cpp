@@ -6,12 +6,15 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 // local includes
@@ -23,6 +26,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
@@ -321,6 +325,20 @@ namespace lvh::detail::test {
 
   std::size_t macos_backend_unicode_chunk_length(const std::vector<std::uint16_t> &characters, std::size_t offset) {
     return macos::unicode_chunk_length(std::vector<UniChar>(characters.begin(), characters.end()), offset);
+  }
+
+  std::size_t macos_backend_text_chunk_length(
+    const std::vector<std::uint16_t> &characters,
+    std::size_t offset,
+    const std::vector<std::uint16_t> &typable
+  ) {
+    return macos::text_chunk_length(std::vector<UniChar>(characters.begin(), characters.end()), offset, [&typable](UniChar character) {
+      return std::ranges::find(typable, character) != typable.end();
+    });
+  }
+
+  std::uint64_t macos_backend_layout_key_flags(std::uint64_t flags, bool shift, bool option) {
+    return static_cast<std::uint64_t>(macos::layout_key_flags(static_cast<CGEventFlags>(flags), {.key = 0, .shift = shift, .option = option}));
   }
 
   bool macos_backend_is_modifier_key(KeyboardKeyCode key_code) {

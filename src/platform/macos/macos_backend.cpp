@@ -6,18 +6,22 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 // platform includes
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
 #include <IOKit/hidsystem/IOHIDParameter.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
@@ -540,6 +544,147 @@ namespace lvh::detail {
     }
 
     /**
+     * @brief Key and modifiers that type one character on the active keyboard layout.
+     */
+    struct LayoutKey {
+      CGKeyCode key {};  ///< macOS virtual key code.
+      bool shift = false;  ///< Whether the character needs Shift.
+      bool option = false;  ///< Whether the character needs Option.
+    };
+
+    /**
+     * @brief Characters of the active keyboard layout, each with the key needing the fewest modifiers.
+     */
+    using LayoutKeyMap = std::unordered_map<UniChar, LayoutKey>;
+
+    /**
+     * @brief Replace the Shift, Option and Caps Lock bits of event flags with those a layout key needs.
+     *
+     * @param flags Event flags to adjust.
+     * @param layout_key Key that types the intended character.
+     * @return Flags with only the modifiers the layout key needs among Shift, Option and Caps Lock.
+     */
+    inline CGEventFlags layout_key_flags(CGEventFlags flags, const LayoutKey &layout_key) {
+      constexpr CGEventFlags replaced = kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | kCGEventFlagMaskAlphaShift |
+                                        NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK | NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK;
+      flags &= ~replaced;
+      if (layout_key.shift) {
+        flags |= kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK;
+      }
+      if (layout_key.option) {
+        flags |= kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK;
+      }
+      return flags;
+    }
+
+    /**
+     * @brief Read the character each key types on the current keyboard layout.
+     *
+     * Text Input Sources are only safe on the main thread, so call this there.
+     *
+     * @param keyboard_type Keyboard type the posted events carry, so ISO keys translate as they will be typed.
+     * @return Character-to-key map, empty when the layout cannot be read.
+     */
+    inline std::shared_ptr<const LayoutKeyMap> build_layout_key_map(UInt32 keyboard_type) {
+      auto map = std::make_shared<LayoutKeyMap>();
+      const auto source = TISCopyCurrentKeyboardLayoutInputSource();
+      if (!source) {
+        return map;
+      }
+
+      const auto data = static_cast<CFDataRef>(TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData));
+      if (data) {
+        const auto layout = reinterpret_cast<const UCKeyboardLayout *>(CFDataGetBytePtr(data));
+        // Fewest modifiers first: the first key found for a character is kept.
+        constexpr std::array<std::pair<bool, bool>, 4> modifier_sets {{{false, false}, {true, false}, {false, true}, {true, true}}};
+        for (const auto &[shift, option] : modifier_sets) {
+          const UInt32 modifier_state = ((shift ? shiftKey : 0) | (option ? optionKey : 0)) >> 8;
+          for (UInt16 key = 0; key < 0x80; ++key) {
+            // 0x41-0x5C holds the keypad, whose characters would bypass Num Lock handling.
+            if (key >= kVK_ANSI_KeypadDecimal && key <= kVK_ANSI_Keypad9) {
+              continue;
+            }
+            UInt32 dead_key_state = 0;
+            std::array<UniChar, 4> output {};
+            UniCharCount length = 0;
+            const auto status = UCKeyTranslate(layout, key, kUCKeyActionDown, modifier_state, keyboard_type, 0, &dead_key_state, output.size(), &length, output.data());
+            // shortcut: dead-key-only characters (^ ¨ ` ~ on AZERTY) keep the attached-character path, so the
+            // lock screen still mistypes them; post the dead key then Space if a password needs one.
+            if (status != noErr || dead_key_state != 0 || length != 1) {
+              continue;
+            }
+            const auto character = output[0];
+            if (character < 0x20 || character == 0x7F || CFStringIsSurrogateHighCharacter(character) || CFStringIsSurrogateLowCharacter(character)) {
+              continue;
+            }
+            map->try_emplace(character, LayoutKey {key, shift, option});
+          }
+        }
+      }
+      CFRelease(source);
+      return map;
+    }
+
+    /**
+     * @brief Character-to-key map of the active layout, rebuilt on the main thread at most once a second.
+     */
+    class KeyboardLayoutTable {
+    public:
+      /**
+       * @brief Current map, or null before the main thread first built it.
+       *
+       * @return Immutable map shared with the caller.
+       */
+      std::shared_ptr<const LayoutKeyMap> snapshot() const {
+        std::lock_guard lock {mutex_};
+        return map_;
+      }
+
+      /**
+       * @brief Ask the main thread to rebuild the map, unless a rebuild is queued or ran within the last second.
+       *
+       * Without a main queue being serviced the map stays empty, and callers keep their fallback.
+       *
+       * @param table Table to rebuild, kept alive until the rebuild ran.
+       * @param source Keyboard event source whose keyboard type the posted events carry.
+       */
+      static void request_rebuild(const std::shared_ptr<KeyboardLayoutTable> &table, CGEventSourceRef source) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+          std::lock_guard lock {table->mutex_};
+          if (table->rebuild_pending_ || now - table->last_rebuild_request_ < std::chrono::seconds {1}) {
+            return;
+          }
+          table->rebuild_pending_ = true;
+          table->last_rebuild_request_ = now;
+        }
+
+        struct Request {
+          std::shared_ptr<KeyboardLayoutTable> table;  ///< Table to store the rebuilt map in.
+          UInt32 keyboard_type;  ///< Keyboard type of the posted events.
+        };
+
+        auto keyboard_type = source ? CGEventSourceGetKeyboardType(source) : 0;
+        if (keyboard_type == 0) {
+          keyboard_type = LMGetKbdType();
+        }
+        dispatch_async_f(dispatch_get_main_queue(), new Request {table, keyboard_type}, [](void *context) {
+          const std::unique_ptr<Request> request {static_cast<Request *>(context)};
+          auto map = build_layout_key_map(request->keyboard_type);
+          std::lock_guard lock {request->table->mutex_};
+          request->table->map_ = std::move(map);
+          request->table->rebuild_pending_ = false;
+        });
+      }
+
+    private:
+      mutable std::mutex mutex_;  ///< Guards every member.
+      std::shared_ptr<const LayoutKeyMap> map_;  ///< Last map the main thread built.
+      bool rebuild_pending_ = false;  ///< Whether a rebuild is queued on the main thread.
+      std::chrono::steady_clock::time_point last_rebuild_request_ {};  ///< When the last rebuild was queued.
+    };
+
+    /**
      * @brief Shared macOS backend state.
      *
      * Local-event suppression on `source` is set to zero so cursor warps do not
@@ -555,6 +700,7 @@ namespace lvh::detail {
           scroll_lines_per_detent_value {read_scroll_lines_per_detent(scrollwheel_scaling)},
           last_screen_locked {screen_locked()} {
         configure_source();
+        KeyboardLayoutTable::request_rebuild(layout_table, keyboard_source);
       }
 
       MacosInputState(const MacosInputState &) = delete;
@@ -654,6 +800,7 @@ namespace lvh::detail {
       bool hid_system_checked = false;  ///< Whether opening `hid_system` was attempted, guarded by `keyboard_mutex`.
       std::chrono::steady_clock::time_point last_lock_check {};  ///< Last lock-state poll.
       bool last_screen_locked = false;  ///< Lock state the current `source` was created in.
+      std::shared_ptr<KeyboardLayoutTable> layout_table = std::make_shared<KeyboardLayoutTable>();  ///< Character-to-key map of the active layout.
 
     private:
       /**
@@ -793,6 +940,28 @@ namespace lvh::detail {
     }
 
     /**
+     * @brief Length of the next text chunk, sending each character the layout can type on its own key.
+     *
+     * @param characters UTF-16 text.
+     * @param offset Start of the chunk.
+     * @param typable Whether the active layout has a key for a character.
+     * @return 1 for a typable character, otherwise the run of untypable characters one event can carry.
+     */
+    template<typename Typable>
+    std::size_t text_chunk_length(const std::vector<UniChar> &characters, std::size_t offset, Typable typable) {
+      if (typable(characters[offset])) {
+        return 1;
+      }
+      const auto count = unicode_chunk_length(characters, offset);
+      for (std::size_t index = 1; index < count; ++index) {
+        if (typable(characters[offset + index])) {
+          return index;
+        }
+      }
+      return count;
+    }
+
+    /**
      * @brief Backend keyboard backed by CoreGraphics keyboard events.
      */
     class MacosKeyboard final: public BackendKeyboard {
@@ -821,6 +990,7 @@ namespace lvh::detail {
           return OperationStatus::failure(backend_failure, "macOS keyboard event source is unavailable");
         }
 
+        KeyboardLayoutTable::request_rebuild(state_->layout_table, state_->keyboard_source);
         std::lock_guard lock {state_->keyboard_mutex};
         const auto keyboard_event = create_keyboard_event(*state_, *key, event.pressed);
         if (!keyboard_event) {
@@ -831,12 +1001,45 @@ namespace lvh::detail {
         // such as AZERTY the position would type another character, so attach the intended character.
         // Shortcuts match the key position, so leave Control, Command and Option chords untouched.
         constexpr CGEventFlags shortcut_flags = kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate;
-        if (!event.uses_normalized_key_code && (state_->keyboard_flags & shortcut_flags) == 0) {
-          // Caps Lock only changes letters (VK 'A'..'Z'), and Shift undoes it, as on a real US keyboard.
-          const bool shift = (state_->keyboard_flags & kCGEventFlagMaskShift) != 0;
-          const bool caps = (state_->keyboard_flags & kCGEventFlagMaskAlphaShift) != 0 && event.key_code >= 0x41 && event.key_code <= 0x5A;
-          if (const auto character = us_english_character(event.key_code, shift != caps)) {
-            CGEventKeyboardSetUnicodeString(keyboard_event, 1, &*character);
+        if (!event.uses_normalized_key_code) {
+          const auto slot = event.key_code & 0xFF;
+          auto &remembered = layout_keys_[slot];
+          // Held keys repeat as further presses: keep them on the first press's key, so a modifier change
+          // during the repeat cannot leave that key down without a release.
+          const bool repeat = event.pressed && held_[slot];
+          std::optional<LayoutKey> layout_key;
+          if (!event.pressed) {
+            // The release goes to the key the press used, even if Shift changed in between.
+            layout_key = std::exchange(remembered, std::nullopt);
+            held_.reset(slot);
+          } else if (repeat) {
+            layout_key = remembered;
+          }
+          if ((state_->keyboard_flags & shortcut_flags) == 0) {
+            // Caps Lock only changes letters (VK 'A'..'Z'), and Shift undoes it, as on a real US keyboard.
+            const bool shift = (state_->keyboard_flags & kCGEventFlagMaskShift) != 0;
+            const bool caps = (state_->keyboard_flags & kCGEventFlagMaskAlphaShift) != 0 && event.key_code >= 0x41 && event.key_code <= 0x5A;
+            const auto character = us_english_character(event.key_code, shift != caps);
+            if (character) {
+              CGEventKeyboardSetUnicodeString(keyboard_event, 1, &*character);
+            }
+            // Secure fields such as the lock screen password ignore the attached character and translate
+            // the keycode with the active layout, so post the key that types the character on that layout.
+            if (event.pressed && !repeat && character) {
+              if (const auto layout = state_->layout_table->snapshot()) {
+                if (const auto found = layout->find(*character); found != layout->end()) {
+                  layout_key = found->second;
+                }
+              }
+            }
+          }
+          if (event.pressed) {
+            remembered = layout_key;
+            held_.set(slot);
+          }
+          if (layout_key) {
+            CGEventSetIntegerValueField(keyboard_event, kCGKeyboardEventKeycode, layout_key->key);
+            CGEventSetFlags(keyboard_event, layout_key_flags(CGEventGetFlags(keyboard_event), *layout_key));
           }
         }
 
@@ -875,15 +1078,31 @@ namespace lvh::detail {
         CFStringGetCharacters(text, CFRangeMake(0, length), characters.data());
         CFRelease(text);
 
+        KeyboardLayoutTable::request_rebuild(state_->layout_table, state_->keyboard_source);
+        const auto layout = state_->layout_table->snapshot();
+        const auto layout_key_for = [&layout](UniChar character) -> const LayoutKey * {
+          if (!layout) {
+            return nullptr;
+          }
+          const auto found = layout->find(character);
+          return found == layout->end() ? nullptr : &found->second;
+        };
+
         std::lock_guard lock {state_->keyboard_mutex};
         for (std::size_t offset = 0; offset < characters.size();) {
-          const auto count = unicode_chunk_length(characters, offset);
-          const auto key_down = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, true);
+          // A typable character goes on its own key, so secure fields that ignore the attached text still get it.
+          const auto *layout_key = layout_key_for(characters[offset]);
+          const auto count = text_chunk_length(characters, offset, [&layout_key_for](UniChar character) {
+            return layout_key_for(character) != nullptr;
+          });
+          const CGKeyCode key = layout_key ? layout_key->key : 0;
+          const auto flags = layout_key ? layout_key_flags(state_->keyboard_flags, *layout_key) : state_->keyboard_flags;
+          const auto key_down = CGEventCreateKeyboardEvent(state_->keyboard_source, key, true);
           if (!key_down) {
             return OperationStatus::failure(backend_failure, "create macOS keyboard text key-down event");
           }
 
-          const auto key_up = CGEventCreateKeyboardEvent(state_->keyboard_source, 0, false);
+          const auto key_up = CGEventCreateKeyboardEvent(state_->keyboard_source, key, false);
           if (!key_up) {
             CFRelease(key_down);
             return OperationStatus::failure(backend_failure, "create macOS keyboard text key-up event");
@@ -891,8 +1110,8 @@ namespace lvh::detail {
 
           CGEventKeyboardSetUnicodeString(key_down, count, characters.data() + offset);
           CGEventKeyboardSetUnicodeString(key_up, count, characters.data() + offset);
-          CGEventSetFlags(key_down, state_->keyboard_flags);
-          CGEventSetFlags(key_up, state_->keyboard_flags);
+          CGEventSetFlags(key_down, flags);
+          CGEventSetFlags(key_up, flags);
           CGEventPost(kCGSessionEventTap, key_down);
           CGEventPost(kCGSessionEventTap, key_up);
           CFRelease(key_down);
@@ -909,6 +1128,8 @@ namespace lvh::detail {
 
     private:
       std::shared_ptr<MacosInputState> state_;
+      std::array<std::optional<LayoutKey>, 256> layout_keys_ {};  ///< Layout key each pressed non-normalized key went to, guarded by `keyboard_mutex`.
+      std::bitset<256> held_;  ///< Non-normalized keys pressed and not yet released, guarded by `keyboard_mutex`.
       bool open_ = true;
     };
 

@@ -194,6 +194,30 @@ namespace lvh::detail::test {
   std::size_t macos_backend_unicode_chunk_length(const std::vector<std::uint16_t> &characters, std::size_t offset);
 
   /**
+   * @brief Length of the next text chunk when the active layout can type some characters on their own key.
+   *
+   * @param characters UTF-16 text.
+   * @param offset Start of the chunk.
+   * @param typable Characters the layout can type.
+   * @return Number of UTF-16 units in the chunk.
+   */
+  std::size_t macos_backend_text_chunk_length(
+    const std::vector<std::uint16_t> &characters,
+    std::size_t offset,
+    const std::vector<std::uint16_t> &typable
+  );
+
+  /**
+   * @brief Flags the macOS backend puts on an event it moves to a layout key.
+   *
+   * @param flags Event flags before the move.
+   * @param shift Whether the layout key needs Shift.
+   * @param option Whether the layout key needs Option.
+   * @return Adjusted CoreGraphics event flags.
+   */
+  std::uint64_t macos_backend_layout_key_flags(std::uint64_t flags, bool shift, bool option);
+
+  /**
    * @brief Resolve the flags the macOS backend adds to a key event for the key itself.
    *
    * @param key_code Portable key code.
