@@ -53,6 +53,13 @@ namespace lvh::detail::macos_broker {
     return transfer(fd, std::as_bytes(std::span {&message, 1}));
   }
 
+  /// macOS gives local sockets 8 KiB buffers, smaller than one Message: each send would stall halfway.
+  inline void enlarge_socket_buffers(int fd) {
+    constexpr int size = 64 * 1024;
+    static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)));
+  }
+
   inline bool receive_message(int fd, Message &message) {
     return transfer(fd, std::as_writable_bytes(std::span {&message, 1})) && message.version == protocol_version;
   }
@@ -85,6 +92,7 @@ namespace lvh::detail::macos_broker {
     timeval receive_timeout {.tv_sec = 30, .tv_usec = 0};
     static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout)));
     static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout)));
+    enlarge_socket_buffers(fd);
     sockaddr_un address {};
     address.sun_family = AF_UNIX;
     constexpr std::string_view path {socket_path};

@@ -18,6 +18,7 @@
 #include <libvirtualhid/license.hpp>
 #include <libvirtualhid/report.hpp>
 #include <mutex>
+#include <pthread/qos.h>
 #include <string>
 #include <thread>
 #include <utility>
@@ -86,6 +87,7 @@ namespace lvh::detail {
       }
 
       OperationStatus close() override {
+        int fd = -1;
         {
           std::lock_guard lock {call_mutex_};
           if (fd_ < 0) {
@@ -95,12 +97,13 @@ namespace lvh::detail {
           request.type = macos_broker::MessageType::close;
           static_cast<void>(macos_broker::send_message(fd_, request));
           ::shutdown(fd_, SHUT_RDWR);
-          ::close(fd_);
-          fd_ = -1;
+          fd = std::exchange(fd_, -1);
         }
         if (reader_.joinable()) {
           reader_.join();
         }
+        // Closed only once the reader is gone: a reused descriptor number would hand it another gamepad's socket.
+        ::close(fd);
         {
           std::lock_guard lock {callback_state_->mutex};
           callback_state_->stop = true;
@@ -174,6 +177,12 @@ namespace lvh::detail {
           response_ready_ = false;
         }
         if (!macos_broker::send_message(fd_, request)) {
+          // A partly sent message leaves the stream misaligned: drop the connection as a timeout does.
+          {
+            std::lock_guard lock {mutex_};
+            disconnected_ = true;
+          }
+          ::shutdown(fd_, SHUT_RDWR);
           return OperationStatus::failure(ErrorCode::backend_unavailable, "macOS broker connection closed");
         }
         bool timed_out = false;
@@ -205,6 +214,8 @@ namespace lvh::detail {
       }
 
       void read_loop(int fd) {
+        // Every gamepad report waits on this thread's wake-up: keep it on the broker's interactive QoS.
+        static_cast<void>(::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0));
         macos_broker::Message event;
         while (macos_broker::receive_message(fd, event)) {
           if (event.type == macos_broker::MessageType::response) {

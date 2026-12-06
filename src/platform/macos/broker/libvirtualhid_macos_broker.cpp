@@ -314,6 +314,7 @@ namespace lvh::detail::macos_broker {
       timeval send_timeout {.tv_sec = 5, .tv_usec = 0};
       static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout)));
       static_cast<void>(::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout)));
+      enlarge_socket_buffers(fd);
       Message request;
       if (!receive_message(fd, request)) {
         ::close(fd);
@@ -344,6 +345,7 @@ namespace lvh::detail::macos_broker {
       const auto device = create_device(request, session, cancelled);
       if (!device) {
         static_cast<void>(send_message(fd, response_with_error(lvh::ErrorCode::backend_failure, "Virtual HID creation failed; check broker signing and macOS Accessibility permission")));
+        dispatch_release(cancelled);
         ::close(fd);
         return;
       }
@@ -355,6 +357,8 @@ namespace lvh::detail::macos_broker {
       session.open = false;
       IOHIDUserDeviceCancel(device);
       static_cast<void>(dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER));
+      // Plain C++ (no ARC here): the long-running daemon would otherwise leak one semaphore per gamepad.
+      dispatch_release(cancelled);
       CFRelease(device);
       licenses.remove_device(evaluation, device_id);
       ::close(fd);
